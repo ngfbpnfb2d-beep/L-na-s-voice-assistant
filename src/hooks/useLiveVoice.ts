@@ -547,6 +547,11 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
         }
 
         if (!res.ok || !data?.sessionId) {
+          if (res.status === 404) {
+            throw new Error(
+              "Le serveur vocal (/api/live/start) est introuvable (404) sur cette URL. Utilisez l’aperçu de développement ou republiez l’application pour activer le serveur Node."
+            );
+          }
           throw new Error(
             data?.error ||
               `Le serveur vocal a répondu avec le statut ${res.status}.`
