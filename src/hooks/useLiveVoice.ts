@@ -548,8 +548,18 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
 
         if (!res.ok || !data?.sessionId) {
           if (res.status === 404) {
+            const host = window.location.hostname;
+            if (host.startsWith("ais-pre-")) {
+              const devOrigin = `${window.location.protocol}//${host.replace(
+                /^ais-pre-/,
+                "ais-dev-"
+              )}${window.location.port ? `:${window.location.port}` : ""}`;
+              throw new Error(
+                `L’URL partagée (${host}) sert uniquement les fichiers statiques sans serveur Node.js (/api/live/start → 404). Ouvrez l’aperçu de développement actif : ${devOrigin}`
+              );
+            }
             throw new Error(
-              "Le serveur vocal (/api/live/start) est introuvable (404) sur cette URL. Utilisez l’aperçu de développement ou republiez l’application pour activer le serveur Node."
+              "Le serveur vocal (/api/live/start) est introuvable (404) sur cette URL. Utilisez l’aperçu de développement Node.js."
             );
           }
           throw new Error(
