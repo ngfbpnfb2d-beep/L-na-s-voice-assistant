@@ -105,7 +105,11 @@ export function VoiceVisualizer({
         }
 
         ctx.beginPath();
-        ctx.roundRect(x, y, barWidth, barHeight, barWidth / 2);
+        if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(x, y, barWidth, barHeight, barWidth / 2);
+        } else {
+          ctx.rect(x, y, barWidth, barHeight);
+        }
         ctx.fill();
       }
 

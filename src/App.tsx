@@ -44,6 +44,7 @@ export default function App() {
     status,
     isMuted,
     errorMessage,
+    micNotice,
     transcript,
     elapsedSeconds,
     inputAnalyserRef,
@@ -181,16 +182,19 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={status === "connecting"}
                   onClick={() =>
                     status === "listening" || status === "speaking"
                       ? disconnect()
                       : handleConnect()
                   }
-                  className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-[#D93870] hover:bg-[#BE2C60] text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-[#D93870] hover:bg-[#BE2C60] disabled:opacity-70 text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Mic className="w-4 h-4 shrink-0" />
                   <span>
-                    {status === "listening" || status === "speaking"
+                    {status === "connecting"
+                      ? "Connexion en cours…"
+                      : status === "listening" || status === "speaking"
                       ? "Appel vocal en cours"
                       : "Lancer l’assistant vocal"}
                   </span>
@@ -233,6 +237,7 @@ export default function App() {
               status={status}
               isMuted={isMuted}
               errorMessage={errorMessage}
+              micNotice={micNotice}
               transcript={transcript}
               elapsedSeconds={elapsedSeconds}
               voice={voice}

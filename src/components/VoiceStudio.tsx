@@ -21,6 +21,7 @@ interface VoiceStudioProps {
   status: ConnectionStatus;
   isMuted: boolean;
   errorMessage: string | null;
+  micNotice: string | null;
   transcript: TranscriptEntry[];
   elapsedSeconds: number;
   voice: VoiceName;
@@ -51,6 +52,7 @@ export function VoiceStudio({
   status,
   isMuted,
   errorMessage,
+  micNotice,
   transcript,
   elapsedSeconds,
   voice,
@@ -234,6 +236,16 @@ export function VoiceStudio({
           >
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>{errorMessage}</span>
+          </div>
+        )}
+
+        {micNotice && !errorMessage && (
+          <div
+            role="status"
+            className="rounded-xl border border-[#E4E2DD] bg-[#FAF9F6] px-4 py-2.5 text-xs text-[#575550] flex items-start gap-2.5"
+          >
+            <MicOff className="w-4 h-4 shrink-0 mt-0.5 text-[#D93870]" />
+            <span>{micNotice}</span>
           </div>
         )}
       </div>

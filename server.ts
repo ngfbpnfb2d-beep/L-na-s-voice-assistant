@@ -216,7 +216,7 @@ interface HttpLiveEntry {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "2mb" }));
+  app.use(express.json({ limit: "4mb" }));
 
   const httpSessions = new Map<string, HttpLiveEntry>();
 
@@ -249,14 +249,14 @@ async function startServer() {
     clearTimeout(entry.idleTimer);
     entry.idleTimer = setTimeout(() => {
       cleanupHttpSession(sessionId);
-    }, 5 * 60 * 1000);
+    }, 3 * 60 * 1000);
   };
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
   });
 
-  // HTTP + SSE fallback endpoints for proxy environments where WebSocket upgrades are blocked
+  // HTTP + SSE + Poll endpoints for full compatibility behind any HTTP/2 proxy
   app.post("/api/live/start", async (req, res) => {
     const ai = createAiClient();
     if (!ai) {
@@ -291,7 +291,11 @@ async function startServer() {
         voiceName,
         mode,
         emit,
-        () => cleanupHttpSession(sessionId)
+        () => {
+          if (entryRef) {
+            entryRef.closed = true;
+          }
+        }
       );
 
       entryRef = {
@@ -300,7 +304,7 @@ async function startServer() {
         buffer,
         closed: false,
         keepaliveTimer: null,
-        idleTimer: setTimeout(() => cleanupHttpSession(sessionId), 60_000),
+        idleTimer: setTimeout(() => cleanupHttpSession(sessionId), 2 * 60_000),
       };
       httpSessions.set(sessionId, entryRef);
       res.json({ sessionId, ready: true, voice: voiceName, mode });
@@ -316,20 +320,22 @@ async function startServer() {
     const sessionId =
       typeof req.query.sessionId === "string" ? req.query.sessionId : "";
     const entry = httpSessions.get(sessionId);
-    if (!entry || entry.closed) {
+    if (!entry) {
       res.status(404).json({ error: "Voice session not found or expired." });
       return;
     }
 
+    // Never set "Connection: keep-alive" (forbidden in HTTP/2 per RFC 9113)
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
     res.setHeader("X-Accel-Buffering", "no");
     res.flushHeaders();
 
     entry.sseRes = res;
     resetIdleTimer(sessionId);
 
+    // 2KB padding forces Cloud Run / Envoy proxies to flush initial SSE frame immediately
+    res.write(`: ${" ".repeat(2048)}\n\n`);
     res.write(`data: ${JSON.stringify({ ready: true })}\n\n`);
     while (entry.buffer.length > 0) {
       const item = entry.buffer.shift();
@@ -338,15 +344,41 @@ async function startServer() {
       }
     }
 
+    if (entry.keepaliveTimer) {
+      clearInterval(entry.keepaliveTimer);
+    }
     entry.keepaliveTimer = setInterval(() => {
       if (!res.writableEnded) {
         res.write(": keepalive\n\n");
       }
-    }, 15_000);
+    }, 12_000);
 
     req.on("close", () => {
-      cleanupHttpSession(sessionId);
+      if (entry.sseRes === res) {
+        entry.sseRes = null;
+      }
+      if (entry.keepaliveTimer) {
+        clearInterval(entry.keepaliveTimer);
+        entry.keepaliveTimer = null;
+      }
     });
+  });
+
+  app.get("/api/live/poll", (req, res) => {
+    const sessionId =
+      typeof req.query.sessionId === "string" ? req.query.sessionId : "";
+    const entry = httpSessions.get(sessionId);
+    if (!entry) {
+      res.status(404).json({ error: "Voice session not found or expired." });
+      return;
+    }
+
+    resetIdleTimer(sessionId);
+    const events = entry.buffer.splice(0, entry.buffer.length);
+    if (entry.closed) {
+      httpSessions.delete(sessionId);
+    }
+    res.json({ events, closed: entry.closed });
   });
 
   app.post("/api/live/input", (req, res) => {
