@@ -20,6 +20,25 @@ interface UseLiveVoiceOptions {
   onUiAction?: (action: { type: string; section: string }) => void;
 }
 
+function downsampleTo16k(
+  input: Float32Array,
+  inputSampleRate: number
+): Float32Array {
+  if (inputSampleRate === 16000) return input;
+  const ratio = inputSampleRate / 16000;
+  const outputLength = Math.max(1, Math.floor(input.length / ratio));
+  const output = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = input[idx] ?? 0;
+    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
+    output[i] = s0 + (s1 - s0) * frac;
+  }
+  return output;
+}
+
 function pcmToBase64(float32: Float32Array): string {
   const int16 = new Int16Array(float32.length);
   for (let i = 0; i < float32.length; i++) {
@@ -76,6 +95,7 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
   const nextStartTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const isMutedRef = useRef<boolean>(false);
+  const isLiveReadyRef = useRef<boolean>(false);
   const onUiActionRef = useRef(onUiAction);
   const activeTurnRef = useRef<{ speaker: "user" | "assistant"; id: string } | null>(
     null
@@ -194,6 +214,7 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
       }
       wsRef.current = null;
     }
+    isLiveReadyRef.current = false;
     activeTurnRef.current = null;
   }, [stopQueuedOutput]);
 
@@ -250,42 +271,56 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
       setStatus("connecting");
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        mediaStreamRef.current = stream;
-
-        const inputCtx = new AudioContext({ sampleRate: 16000 });
         const outputCtx = new AudioContext({ sampleRate: 24000 });
-        inputAudioCtxRef.current = inputCtx;
+        if (outputCtx.state === "suspended") await outputCtx.resume();
         outputAudioCtxRef.current = outputCtx;
-
-        const inputAnalyser = inputCtx.createAnalyser();
-        inputAnalyser.fftSize = 128;
-        inputAnalyserRef.current = inputAnalyser;
 
         const outputAnalyser = outputCtx.createAnalyser();
         outputAnalyser.fftSize = 128;
         outputAnalyser.connect(outputCtx.destination);
         outputAnalyserRef.current = outputAnalyser;
 
-        const source = inputCtx.createMediaStreamSource(stream);
-        sourceNodeRef.current = source;
-        source.connect(inputAnalyser);
+        let inputCtx: AudioContext | null = null;
+        let processor: ScriptProcessorNode | null = null;
 
-        const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-        processorRef.current = processor;
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          mediaStreamRef.current = stream;
 
-        // Route through silent gain so ScriptProcessor fires without mic feedback
-        const silentGain = inputCtx.createGain();
-        silentGain.gain.value = 0;
-        source.connect(processor);
-        processor.connect(silentGain);
-        silentGain.connect(inputCtx.destination);
+          inputCtx = new AudioContext({ sampleRate: 16000 });
+          if (inputCtx.state === "suspended") await inputCtx.resume();
+          inputAudioCtxRef.current = inputCtx;
+
+          const inputAnalyser = inputCtx.createAnalyser();
+          inputAnalyser.fftSize = 128;
+          inputAnalyserRef.current = inputAnalyser;
+
+          const source = inputCtx.createMediaStreamSource(stream);
+          sourceNodeRef.current = source;
+          source.connect(inputAnalyser);
+
+          processor = inputCtx.createScriptProcessor(4096, 1, 1);
+          processorRef.current = processor;
+
+          // Route through silent gain so ScriptProcessor fires without mic feedback
+          const silentGain = inputCtx.createGain();
+          silentGain.gain.value = 0;
+          source.connect(processor);
+          processor.connect(silentGain);
+          silentGain.connect(inputCtx.destination);
+        } catch {
+          setIsMuted(true);
+          isMutedRef.current = true;
+          setErrorMessage(
+            "Micro inaccessible ou non autorisé : vous pouvez écouter les réponses vocales et poser vos questions par écrit."
+          );
+        }
 
         const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
         const wsUrl = `${protocol}//${window.location.host}/live?voice=${encodeURIComponent(
@@ -294,18 +329,23 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 
-        processor.onaudioprocess = (event) => {
-          if (
-            isMutedRef.current ||
-            !wsRef.current ||
-            wsRef.current.readyState !== WebSocket.OPEN
-          ) {
-            return;
-          }
-          const channelData = event.inputBuffer.getChannelData(0);
-          const base64 = pcmToBase64(channelData);
-          wsRef.current.send(JSON.stringify({ audio: base64 }));
-        };
+        if (processor && inputCtx) {
+          const activeInputCtx = inputCtx;
+          processor.onaudioprocess = (event) => {
+            if (
+              isMutedRef.current ||
+              !isLiveReadyRef.current ||
+              !wsRef.current ||
+              wsRef.current.readyState !== WebSocket.OPEN
+            ) {
+              return;
+            }
+            const rawData = event.inputBuffer.getChannelData(0);
+            const resampled = downsampleTo16k(rawData, activeInputCtx.sampleRate);
+            const base64 = pcmToBase64(resampled);
+            wsRef.current.send(JSON.stringify({ audio: base64 }));
+          };
+        }
 
         ws.onmessage = (event) => {
           try {
@@ -322,6 +362,7 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
             };
 
             if (msg.ready) {
+              isLiveReadyRef.current = true;
               setStatus("listening");
               if (initialPrompt && initialPrompt.trim()) {
                 appendTranscriptChunk("user", initialPrompt.trim());
@@ -364,7 +405,7 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
 
             if (msg.closed) {
               cleanup();
-              setStatus("idle");
+              setStatus((curr) => (curr === "error" ? "error" : "idle"));
             }
           } catch {
             // Ignore malformed message

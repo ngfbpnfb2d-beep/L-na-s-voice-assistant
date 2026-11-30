@@ -103,6 +103,7 @@ function createAiClient(): GoogleGenAI | null {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      apiVersion: "v1beta",
       headers: {
         "User-Agent": "aistudio-build",
       },
@@ -165,9 +166,6 @@ async function startServer() {
           systemInstruction: buildSystemInstruction(mode),
         },
         callbacks: {
-          onopen: () => {
-            sendSafe({ ready: true, voice: voiceName, mode });
-          },
           onmessage: (message: LiveServerMessage) => {
             const content = message.serverContent;
 
@@ -215,19 +213,28 @@ async function startServer() {
             }
           },
           onerror: (err) => {
+            const errMsg =
+              err && typeof err === "object" && "message" in err
+                ? String((err as { message?: unknown }).message)
+                : "Erreur WebSocket Gemini Live.";
             console.error("Gemini Live error:", err);
             sendSafe({
-              error: "La connexion vocale Gemini Live a rencontré une erreur.",
+              error: `Connexion vocale interrompue : ${errMsg}`,
             });
           },
-          onclose: () => {
+          onclose: (event) => {
+            console.log("Gemini Live closed:", event?.code, event?.reason);
             if (!isClosed) {
+              if (event?.code && event.code !== 1000 && event.reason) {
+                sendSafe({ error: `Session fermée (${event.code}) : ${event.reason}` });
+              }
               sendSafe({ closed: true });
               clientWs.close();
             }
           },
         },
       });
+      sendSafe({ ready: true, voice: voiceName, mode });
     } catch (err) {
       const errorMessage =
         err instanceof Error ? err.message : "Failed to connect to Gemini Live API.";
