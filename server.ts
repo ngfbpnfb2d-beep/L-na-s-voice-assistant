@@ -1,4 +1,5 @@
-import express from "express";
+import express, { type Response } from "express";
+import crypto from "node:crypto";
 import http from "node:http";
 import path from "node:path";
 import dotenv from "dotenv";
@@ -111,16 +112,300 @@ function createAiClient(): GoogleGenAI | null {
   });
 }
 
+type LiveEventPayload = Record<string, unknown>;
+type GeminiLiveSession = Awaited<ReturnType<GoogleGenAI["live"]["connect"]>>;
+
+async function openGeminiLiveSession(
+  ai: GoogleGenAI,
+  voiceName: string,
+  mode: string,
+  emit: (payload: LiveEventPayload) => void,
+  onClosed: () => void
+): Promise<GeminiLiveSession> {
+  let session: GeminiLiveSession | null = null;
+  session = await ai.live.connect({
+    model: "gemini-3.8-live",
+    config: {
+      responseModalities: [Modality.AUDIO],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName },
+        },
+      },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      tools: [{ functionDeclarations: [focusSectionTool] }],
+      systemInstruction: buildSystemInstruction(mode),
+    },
+    callbacks: {
+      onmessage: (message: LiveServerMessage) => {
+        const content = message.serverContent;
+
+        if (content?.inputTranscription?.text) {
+          emit({ inputTranscript: content.inputTranscription.text });
+        }
+
+        if (content?.outputTranscription?.text) {
+          emit({ outputTranscript: content.outputTranscription.text });
+        }
+
+        for (const part of content?.modelTurn?.parts ?? []) {
+          if (part.inlineData?.data) {
+            emit({ audio: part.inlineData.data });
+          }
+        }
+
+        if (content?.interrupted) {
+          emit({ interrupted: true });
+        }
+
+        if (content?.turnComplete) {
+          emit({ turnComplete: true });
+        }
+
+        if (message.toolCall?.functionCalls?.length) {
+          for (const call of message.toolCall.functionCalls) {
+            if (call.name === "focus_section") {
+              const section =
+                typeof call.args?.section === "string"
+                  ? call.args.section
+                  : "experiences";
+              emit({ uiAction: { type: "focus_section", section } });
+              session?.sendToolResponse({
+                functionResponses: [
+                  {
+                    id: call.id,
+                    name: call.name,
+                    response: { result: `Displayed ${section} section on screen.` },
+                  },
+                ],
+              });
+            }
+          }
+        }
+      },
+      onerror: (err) => {
+        const errMsg =
+          err && typeof err === "object" && "message" in err
+            ? String((err as { message?: unknown }).message)
+            : "Erreur Gemini Live.";
+        console.error("Gemini Live error:", err);
+        emit({ error: `Connexion vocale interrompue : ${errMsg}` });
+      },
+      onclose: (event) => {
+        console.log("Gemini Live closed:", event?.code, event?.reason);
+        if (event?.code && event.code !== 1000 && event.reason) {
+          emit({ error: `Session fermée (${event.code}) : ${event.reason}` });
+        }
+        emit({ closed: true });
+        onClosed();
+      },
+    },
+  });
+  return session;
+}
+
+interface HttpLiveEntry {
+  session: GeminiLiveSession;
+  sseRes: Response | null;
+  buffer: LiveEventPayload[];
+  closed: boolean;
+  keepaliveTimer: NodeJS.Timeout | null;
+  idleTimer: NodeJS.Timeout;
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: "2mb" }));
+
+  const httpSessions = new Map<string, HttpLiveEntry>();
+
+  const cleanupHttpSession = (sessionId: string) => {
+    const entry = httpSessions.get(sessionId);
+    if (!entry) return;
+    entry.closed = true;
+    clearTimeout(entry.idleTimer);
+    if (entry.keepaliveTimer) {
+      clearInterval(entry.keepaliveTimer);
+    }
+    try {
+      entry.session.close();
+    } catch {
+      // Ignore close error
+    }
+    if (entry.sseRes && !entry.sseRes.writableEnded) {
+      try {
+        entry.sseRes.end();
+      } catch {
+        // Ignore
+      }
+    }
+    httpSessions.delete(sessionId);
+  };
+
+  const resetIdleTimer = (sessionId: string) => {
+    const entry = httpSessions.get(sessionId);
+    if (!entry) return;
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = setTimeout(() => {
+      cleanupHttpSession(sessionId);
+    }, 5 * 60 * 1000);
+  };
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
   });
 
+  // HTTP + SSE fallback endpoints for proxy environments where WebSocket upgrades are blocked
+  app.post("/api/live/start", async (req, res) => {
+    const ai = createAiClient();
+    if (!ai) {
+      res.status(500).json({
+        error: "GEMINI_API_KEY is not configured in the server environment.",
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as { voice?: string; mode?: string };
+    const voiceName =
+      body.voice && ALLOWED_VOICES.has(body.voice) ? body.voice : "Kore";
+    const mode =
+      body.mode && ALLOWED_MODES.has(body.mode) ? body.mode : "recruiter";
+
+    const sessionId = crypto.randomUUID();
+    const buffer: LiveEventPayload[] = [];
+    let entryRef: HttpLiveEntry | null = null;
+
+    const emit = (payload: LiveEventPayload) => {
+      if (entryRef?.closed) return;
+      if (entryRef?.sseRes && !entryRef.sseRes.writableEnded) {
+        entryRef.sseRes.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } else {
+        buffer.push(payload);
+      }
+    };
+
+    try {
+      const session = await openGeminiLiveSession(
+        ai,
+        voiceName,
+        mode,
+        emit,
+        () => cleanupHttpSession(sessionId)
+      );
+
+      entryRef = {
+        session,
+        sseRes: null,
+        buffer,
+        closed: false,
+        keepaliveTimer: null,
+        idleTimer: setTimeout(() => cleanupHttpSession(sessionId), 60_000),
+      };
+      httpSessions.set(sessionId, entryRef);
+      res.json({ sessionId, ready: true, voice: voiceName, mode });
+    } catch (err) {
+      const errorMessage =
+        err instanceof Error ? err.message : "Failed to connect to Gemini Live API.";
+      console.error("Failed to open HTTP/SSE Gemini Live session:", errorMessage);
+      res.status(500).json({ error: errorMessage });
+    }
+  });
+
+  app.get("/api/live/stream", (req, res) => {
+    const sessionId =
+      typeof req.query.sessionId === "string" ? req.query.sessionId : "";
+    const entry = httpSessions.get(sessionId);
+    if (!entry || entry.closed) {
+      res.status(404).json({ error: "Voice session not found or expired." });
+      return;
+    }
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders();
+
+    entry.sseRes = res;
+    resetIdleTimer(sessionId);
+
+    res.write(`data: ${JSON.stringify({ ready: true })}\n\n`);
+    while (entry.buffer.length > 0) {
+      const item = entry.buffer.shift();
+      if (item) {
+        res.write(`data: ${JSON.stringify(item)}\n\n`);
+      }
+    }
+
+    entry.keepaliveTimer = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(": keepalive\n\n");
+      }
+    }, 15_000);
+
+    req.on("close", () => {
+      cleanupHttpSession(sessionId);
+    });
+  });
+
+  app.post("/api/live/input", (req, res) => {
+    const body = (req.body || {}) as {
+      sessionId?: string;
+      audio?: string;
+      text?: string;
+    };
+    const entry = body.sessionId ? httpSessions.get(body.sessionId) : undefined;
+    if (!entry || entry.closed) {
+      res.status(404).json({ error: "Voice session not active." });
+      return;
+    }
+
+    resetIdleTimer(body.sessionId!);
+
+    try {
+      if (typeof body.audio === "string" && body.audio.length > 0) {
+        entry.session.sendRealtimeInput({
+          audio: {
+            data: body.audio,
+            mimeType: "audio/pcm;rate=16000",
+          },
+        });
+      }
+      if (typeof body.text === "string" && body.text.trim().length > 0) {
+        entry.session.sendRealtimeInput({
+          text: body.text.trim(),
+        });
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to send audio/text";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post("/api/live/stop", (req, res) => {
+    const body = (req.body || {}) as { sessionId?: string };
+    if (body.sessionId) {
+      cleanupHttpSession(body.sessionId);
+    }
+    res.json({ ok: true });
+  });
+
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: "/live" });
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+
+  server.on("upgrade", (req, socket, head) => {
+    const pathname = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`)
+      .pathname;
+    if (pathname === "/live") {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
 
   wss.on("connection", async (clientWs: WebSocket, req) => {
     const ai = createAiClient();
@@ -141,104 +426,33 @@ async function startServer() {
     const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : "Kore";
     const mode = ALLOWED_MODES.has(requestedMode) ? requestedMode : "recruiter";
 
-    let session: Awaited<ReturnType<typeof ai.live.connect>> | null = null;
+    let session: GeminiLiveSession | null = null;
     let isClosed = false;
 
-    const sendSafe = (payload: Record<string, unknown>) => {
+    const sendSafe = (payload: LiveEventPayload) => {
       if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(JSON.stringify(payload));
       }
     };
 
     try {
-      session = await ai.live.connect({
-        model: "gemini-3.8-live",
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
-            },
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          tools: [{ functionDeclarations: [focusSectionTool] }],
-          systemInstruction: buildSystemInstruction(mode),
-        },
-        callbacks: {
-          onmessage: (message: LiveServerMessage) => {
-            const content = message.serverContent;
-
-            if (content?.inputTranscription?.text) {
-              sendSafe({ inputTranscript: content.inputTranscription.text });
-            }
-
-            if (content?.outputTranscription?.text) {
-              sendSafe({ outputTranscript: content.outputTranscription.text });
-            }
-
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                sendSafe({ audio: part.inlineData.data });
-              }
-            }
-
-            if (content?.interrupted) {
-              sendSafe({ interrupted: true });
-            }
-
-            if (content?.turnComplete) {
-              sendSafe({ turnComplete: true });
-            }
-
-            if (message.toolCall?.functionCalls?.length) {
-              for (const call of message.toolCall.functionCalls) {
-                if (call.name === "focus_section") {
-                  const section =
-                    typeof call.args?.section === "string"
-                      ? call.args.section
-                      : "experiences";
-                  sendSafe({ uiAction: { type: "focus_section", section } });
-                  session?.sendToolResponse({
-                    functionResponses: [
-                      {
-                        id: call.id,
-                        name: call.name,
-                        response: { result: `Displayed ${section} section on screen.` },
-                      },
-                    ],
-                  });
-                }
-              }
-            }
-          },
-          onerror: (err) => {
-            const errMsg =
-              err && typeof err === "object" && "message" in err
-                ? String((err as { message?: unknown }).message)
-                : "Erreur WebSocket Gemini Live.";
-            console.error("Gemini Live error:", err);
-            sendSafe({
-              error: `Connexion vocale interrompue : ${errMsg}`,
-            });
-          },
-          onclose: (event) => {
-            console.log("Gemini Live closed:", event?.code, event?.reason);
-            if (!isClosed) {
-              if (event?.code && event.code !== 1000 && event.reason) {
-                sendSafe({ error: `Session fermée (${event.code}) : ${event.reason}` });
-              }
-              sendSafe({ closed: true });
-              clientWs.close();
-            }
-          },
-        },
-      });
+      session = await openGeminiLiveSession(
+        ai,
+        voiceName,
+        mode,
+        sendSafe,
+        () => {
+          if (!isClosed) {
+            isClosed = true;
+            clientWs.close();
+          }
+        }
+      );
       sendSafe({ ready: true, voice: voiceName, mode });
     } catch (err) {
       const errorMessage =
         err instanceof Error ? err.message : "Failed to connect to Gemini Live API.";
-      console.error("Failed to open Gemini Live session:", errorMessage);
+      console.error("Failed to open WebSocket Gemini Live session:", errorMessage);
       sendSafe({ error: errorMessage });
       clientWs.close();
       return;
