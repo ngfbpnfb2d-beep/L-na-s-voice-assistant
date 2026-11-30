@@ -548,18 +548,32 @@ export function useLiveVoice({ onUiAction }: UseLiveVoiceOptions = {}) {
 
         if (!res.ok || !data?.sessionId) {
           if (res.status === 404) {
+            let healthOk = false;
+            try {
+              const healthRes = await fetch(buildAppUrl("/api/health"), {
+                credentials: "same-origin",
+              });
+              healthOk = healthRes.ok;
+            } catch {
+              healthOk = false;
+            }
+
             const host = window.location.hostname;
-            if (host.startsWith("ais-pre-")) {
-              const devOrigin = `${window.location.protocol}//${host.replace(
-                /^ais-pre-/,
-                "ais-dev-"
-              )}${window.location.port ? `:${window.location.port}` : ""}`;
+            const origin = window.location.origin;
+            if (!healthOk) {
+              const devHint = host.startsWith("ais-pre-")
+                ? ` Ouvrez l’URL de développement : ${window.location.protocol}//${host.replace(
+                    /^ais-pre-/,
+                    "ais-dev-"
+                  )}`
+                : " Ouvrez l’aperçu de développement (ais-dev) ou déployez avec Node.js (`npm run start`).";
               throw new Error(
-                `L’URL partagée (${host}) sert uniquement les fichiers statiques sans serveur Node.js (/api/live/start → 404). Ouvrez l’aperçu de développement actif : ${devOrigin}`
+                `Aucun serveur Node.js actif sur ${origin} (/api/live/start → 404).${devHint}`
               );
             }
+
             throw new Error(
-              "Le serveur vocal (/api/live/start) est introuvable (404) sur cette URL. Utilisez l’aperçu de développement Node.js."
+              `Route /api/live/start introuvable (404) sur ${origin}.`
             );
           }
           throw new Error(
