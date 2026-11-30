@@ -1,0 +1,6 @@
+{
+  "name": "Léna Le Coeur — Voice Assistant",
+  "description": "Real-time bilingual voice assistant and interactive portfolio for Léna Le Coeur, Event Project Manager & M2 student at EFAP Paris.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
